@@ -1,0 +1,1175 @@
+diff --git a/src/cpu/o3/commit.cc b/src/cpu/o3/commit.cc
+index 84a92997a1..b1bd02d2a4 100644
+--- a/src/cpu/o3/commit.cc
++++ b/src/cpu/o3/commit.cc
+@@ -54,30 +54,33 @@
+ #include "cpu/o3/cpu.hh"
+ #include "cpu/o3/dyn_inst.hh"
+ #include "cpu/o3/limits.hh"
+ #include "cpu/o3/thread_state.hh"
+ #include "cpu/timebuf.hh"
+ #include "debug/Activity.hh"
+ #include "debug/Commit.hh"
+ #include "debug/CommitRate.hh"
+ #include "debug/Drain.hh"
+ #include "debug/ExecFaulting.hh"
+ #include "debug/HtmCpu.hh"
+ #include "debug/O3PipeView.hh"
+ #include "params/BaseO3CPU.hh"
+ #include "sim/faults.hh"
+ #include "sim/full_system.hh"
++#include "debug/RIDL.hh"
++#include "sim/faults.hh"
++#include "debug/RIDL_1.hh"
+ 
+ namespace gem5
+ {
+ 
+ namespace o3
+ {
+ 
+ void
+ Commit::processTrapEvent(ThreadID tid)
+ {
+     // This will get reset by commit if it was switched out at the
+     // time of this event processing.
+     trapSquash[tid] = true;
+ }
+ 
+@@ -1158,90 +1161,120 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num)
+             head_inst->staticInst->getName(), inst_fault->name());
+             inst_fault = std::make_shared<GenericHtmFailureFault>(
+                 head_inst->getHtmTransactionUid(),
+                 HtmFailureFaultCause::EXCEPTION);
+         }
+         // If this point is reached and the fault inherits from the HTM fault,
+         // then there is no need to raise a new fault
+     }
+ 
+     // Stores mark themselves as completed.
+     if (!head_inst->isStore() && inst_fault == NoFault) {
+         head_inst->setCompleted();
+     }
+ 
+     if (inst_fault != NoFault) {
+-        DPRINTF(Commit, "Inst [tid:%i] [sn:%llu] PC %s has a fault\n",
++            // DPRINTF(RIDL_1,
++            //     "RIDL/Commit: inst with fault at head: sn=%llu, PC=%s, tid=%d, "
++            //     "fault=%s effAddr=%#lx\n",
++            //     head_inst->seqNum,
++            //     head_inst->pcState(),
++            //     tid,
++            //     inst_fault->name(),
++            //     (unsigned long)head_inst->effAddr);
++
++        // 保持 HTM 行为（与原生 gem5 一致）
++        if (head_inst->inHtmTransactionalState()) {
++            if (!std::dynamic_pointer_cast<GenericHtmFailureFault>(inst_fault)) {
++                DPRINTF(HtmCpu,
++                    "%s - fault (%s) encountered within transaction"
++                    " - converting to GenericHtmFailureFault\n",
++                    head_inst->staticInst->getName(),
++                    inst_fault->name());
++
++                inst_fault = std::make_shared<GenericHtmFailureFault>(
++                    head_inst->getHtmTransactionUid(),
++                    HtmFailureFaultCause::EXCEPTION);
++            }
++        }
++
++        // === 统一处理 ReExec（包括 LSQ 挂的 ReExec 等） ===
++        if (std::dynamic_pointer_cast<ReExec>(inst_fault)) {
++            DPRINTF(RIDL_1,
++                    "RIDL/Commit: ReExec at head, squashDueToMemOrder: "
++                    "sn=%llu PC=%s tid=%d effAddr=%#lx fault=%s\n",
++                    head_inst->seqNum, head_inst->pcState(), tid,
++                    (unsigned long)head_inst->effAddr, inst_fault->name());
++
++
++            // 走 O3 自带的 mem-order squash 路径
++            iewStage->externalSquashDueToMemOrder(head_inst, tid);
++
++            // 清掉 fault，避免被当成真正 trap
++            head_inst->fault = NoFault;
++            inst_fault = NoFault;
++
++            // 本周期不再 commit 这条（已经被 squash 掉）
++            return false;
++        }
++
++        // 其它 fault 还是按原生方式 trap
++        DPRINTF(Commit,
++                "Inst [tid:%i] [sn:%llu] PC %s has a fault\n",
+                 tid, head_inst->seqNum, head_inst->pcState());
+ 
+         if (iewStage->hasStoresToWB(tid) || inst_num > 0) {
+             DPRINTF(Commit,
+                     "[tid:%i] [sn:%llu] "
+                     "Stores outstanding, fault must wait.\n",
+                     tid, head_inst->seqNum);
+             return false;
+         }
+ 
+         head_inst->setCompleted();
+ 
+-        // If instruction has faulted, let the checker execute it and
+-        // check if it sees the same fault and control flow.
+         if (cpu->checker) {
+-            // Need to check the instruction before its fault is processed
+             cpu->checker->verify(head_inst);
+         }
+ 
+         assert(!thread[tid]->noSquashFromTC);
+-
+-        // Mark that we're in state update mode so that the trap's
+-        // execution doesn't generate extra squashes.
+         thread[tid]->noSquashFromTC = true;
+ 
+-        // Execute the trap.  Although it's slightly unrealistic in
+-        // terms of timing (as it doesn't wait for the full timing of
+-        // the trap event to complete before updating state), it's
+-        // needed to update the state as soon as possible.  This
+-        // prevents external agents from changing any specific state
+-        // that the trap need.
+         cpu->trap(inst_fault, tid,
+-                  head_inst->notAnInst() ? nullStaticInstPtr :
+-                      head_inst->staticInst);
++                head_inst->notAnInst() ? nullStaticInstPtr :
++                    head_inst->staticInst);
+ 
+-        // Exit state update mode to avoid accidental updating.
+         thread[tid]->noSquashFromTC = false;
+ 
+         commitStatus[tid] = TrapPending;
+ 
+         DPRINTF(Commit,
+             "[tid:%i] [sn:%llu] Committing instruction with fault\n",
+             tid, head_inst->seqNum);
+-        if (head_inst->traceData) {
+-            // We ignore ReExecution "faults" here as they are not real
+-            // (architectural) faults but signal flush/replays.
+-            if (debug::ExecFaulting
+-                && dynamic_cast<ReExec*>(inst_fault.get()) == nullptr) {
+ 
++        if (head_inst->traceData) {
++            if (debug::ExecFaulting &&
++                dynamic_cast<ReExec*>(inst_fault.get()) == nullptr) {
+                 head_inst->traceData->setFaulting(true);
+                 head_inst->traceData->setFetchSeq(head_inst->seqNum);
+                 head_inst->traceData->setCPSeq(thread[tid]->numOp);
+                 head_inst->traceData->dump();
+             }
+             delete head_inst->traceData;
+             head_inst->traceData = NULL;
+         }
+ 
+-        // Generate trap squash event.
+         generateTrapEvent(tid, inst_fault);
+         return false;
+     }
+ 
+     updateComInstStats(head_inst);
+ 
+     DPRINTF(Commit,
+             "[tid:%i] [sn:%llu] Committing instruction with PC %s\n",
+             tid, head_inst->seqNum, head_inst->pcState());
+     if (head_inst->traceData) {
+         head_inst->traceData->setFetchSeq(head_inst->seqNum);
+         head_inst->traceData->setCPSeq(thread[tid]->numOp);
+         head_inst->traceData->dump();
+         delete head_inst->traceData;
+         head_inst->traceData = NULL;
+diff --git a/src/cpu/o3/dyn_inst.cc b/src/cpu/o3/dyn_inst.cc
+index 0f500d8923..5a2213861f 100644
+--- a/src/cpu/o3/dyn_inst.cc
++++ b/src/cpu/o3/dyn_inst.cc
+@@ -47,31 +47,33 @@
+ #include "debug/IQ.hh"
+ #include "debug/O3PipeView.hh"
+ 
+ namespace gem5
+ {
+ 
+ namespace o3
+ {
+ 
+ DynInst::DynInst(const Arrays &arrays, const StaticInstPtr &static_inst,
+         const StaticInstPtr &_macroop, InstSeqNum seq_num, CPU *_cpu)
+     : seqNum(seq_num), staticInst(static_inst), cpu(_cpu),
+       _numSrcs(arrays.numSrcs), _numDests(arrays.numDests),
+       _flatDestIdx(arrays.flatDestIdx), _destIdx(arrays.destIdx),
+       _prevDestIdx(arrays.prevDestIdx), _srcIdx(arrays.srcIdx),
+-      _readySrcIdx(arrays.readySrcIdx), macroop(_macroop)
++      _readySrcIdx(arrays.readySrcIdx), macroop(_macroop),
++      _ridlTainted(false),
++      _ridlSecretTainted(false)
+ {
+     std::fill(_readySrcIdx, _readySrcIdx + (numSrcs() + 7) / 8, 0);
+ 
+     status.reset();
+ 
+     instFlags.reset();
+     instFlags[RecordResult] = true;
+     instFlags[Predicate] = true;
+     instFlags[MemAccPredicate] = true;
+ 
+ #ifndef NDEBUG
+     ++cpu->instcount;
+ 
+     if (cpu->instcount > 1500) {
+ #ifdef GEM5_DEBUG
+diff --git a/src/cpu/o3/dyn_inst.hh b/src/cpu/o3/dyn_inst.hh
+index 63bf5ac59d..2f9f0fc069 100644
+--- a/src/cpu/o3/dyn_inst.hh
++++ b/src/cpu/o3/dyn_inst.hh
+@@ -65,32 +65,41 @@
+ #include "debug/HtmCpu.hh"
+ 
+ namespace gem5
+ {
+ 
+ class Packet;
+ 
+ namespace o3
+ {
+ 
+ class DynInst : public ExecContext, public RefCounted
+ {
+   private:
+     DynInst(const StaticInstPtr &staticInst, const StaticInstPtr &macroop,
+             InstSeqNum seq_num, CPU *cpu);
++    bool _ridlTainted = false;
++    bool _ridlSecretTainted = false;
+ 
+   public:
++
++    void setRidlTainted(bool v = true) { _ridlTainted = v; }
++    bool isRidlTainted() const { return _ridlTainted; }
++    
++    void setRidlSecretTainted(bool v = true) { _ridlSecretTainted = v; }
++    bool isRidlSecretTainted() const { return _ridlSecretTainted; }
++
+     // The list of instructions iterator type.
+     typedef typename std::list<DynInstPtr>::iterator ListIt;
+ 
+     struct Arrays
+     {
+         size_t numSrcs;
+         size_t numDests;
+ 
+         RegId *flatDestIdx;
+         PhysRegIdPtr *destIdx;
+         PhysRegIdPtr *prevDestIdx;
+         PhysRegIdPtr *srcIdx;
+         uint8_t *readySrcIdx;
+     };
+ 
+diff --git a/src/cpu/o3/fetch.cc b/src/cpu/o3/fetch.cc
+index 452545e871..a31466e0dc 100644
+--- a/src/cpu/o3/fetch.cc
++++ b/src/cpu/o3/fetch.cc
+@@ -948,30 +948,31 @@ Fetch::checkSignalsAndUpdate(ThreadID tid)
+                     fromCommit->commitInfo[tid].branchTaken, tid);
+         } else {
+             branchPred->squash(fromCommit->commitInfo[tid].doneSeqNum,
+                               tid);
+         }
+ 
+         return true;
+     } else if (fromCommit->commitInfo[tid].doneSeqNum) {
+         // Update the branch predictor if it wasn't a squashed instruction
+         // that was broadcasted.
+         branchPred->update(fromCommit->commitInfo[tid].doneSeqNum, tid);
+     }
+ 
+     // Check squash signals from decode.
+     if (fromDecode->decodeInfo[tid].squash) {
++
+         DPRINTF(Fetch, "[tid:%i] Squashing instructions due to squash "
+                 "from decode.\n",tid);
+ 
+         // Update the branch predictor.
+         if (fromDecode->decodeInfo[tid].branchMispredict) {
+             branchPred->squash(fromDecode->decodeInfo[tid].doneSeqNum,
+                     *fromDecode->decodeInfo[tid].nextPC,
+                     fromDecode->decodeInfo[tid].branchTaken, tid);
+         } else {
+             branchPred->squash(fromDecode->decodeInfo[tid].doneSeqNum,
+                               tid);
+         }
+ 
+         if (fetchStatus[tid] != Squashing) {
+ 
+diff --git a/src/cpu/o3/iew.cc b/src/cpu/o3/iew.cc
+index a8acb4c762..59bc2d9e43 100644
+--- a/src/cpu/o3/iew.cc
++++ b/src/cpu/o3/iew.cc
+@@ -45,30 +45,34 @@
+ 
+ #include "cpu/o3/iew.hh"
+ 
+ #include <queue>
+ 
+ #include "cpu/checker/cpu.hh"
+ #include "cpu/o3/dyn_inst.hh"
+ #include "cpu/o3/fu_pool.hh"
+ #include "cpu/o3/limits.hh"
+ #include "cpu/timebuf.hh"
+ #include "debug/Activity.hh"
+ #include "debug/Drain.hh"
+ #include "debug/IEW.hh"
+ #include "debug/O3PipeView.hh"
+ #include "params/BaseO3CPU.hh"
++#include "debug/RIDL.hh"
++#include "debug/RIDL_1.hh"
++#include "sim/faults.hh"
++#include <string>   // 新增
+ 
+ namespace gem5
+ {
+ 
+ namespace o3
+ {
+ 
+ IEW::IEW(CPU *_cpu, const BaseO3CPUParams &params)
+     : issueToExecQueue(params.backComSize, params.forwardComSize),
+       cpu(_cpu),
+       instQueue(_cpu, this, params),
+       ldstQueue(_cpu, this, params),
+       fuPool(params.fuPool),
+       commitToIEWDelay(params.commitToIEWDelay),
+       renameToIEWDelay(params.renameToIEWDelay),
+@@ -176,55 +180,74 @@ IEW::IEWStats::IEWStats(CPU *cpu)
+              predictedTakenIncorrect + predictedNotTakenIncorrect),
+     executedInstStats(cpu),
+     ADD_STAT(instsToCommit, statistics::units::Count::get(),
+              "Cumulative count of insts sent to commit"),
+     ADD_STAT(writebackCount, statistics::units::Count::get(),
+              "Cumulative count of insts written-back"),
+     ADD_STAT(producerInst, statistics::units::Count::get(),
+              "Number of instructions producing a value"),
+     ADD_STAT(consumerInst, statistics::units::Count::get(),
+              "Number of instructions consuming a value"),
+     ADD_STAT(wbRate, statistics::units::Rate<
+                 statistics::units::Count, statistics::units::Cycle>::get(),
+              "Insts written-back per cycle"),
+     ADD_STAT(wbFanout, statistics::units::Rate<
+                 statistics::units::Count, statistics::units::Count>::get(),
+-             "Average fanout of values written-back")
++             "Average fanout of values written-back"),
++
++    ADD_STAT(gridwrExecs, statistics::units::Count::get(),
++              "Executed UD2/gridwr instructions (including transient), per-thread"),
++    ADD_STAT(gridwrRet0, statistics::units::Count::get(),
++              "UD2/gridwr return == 0, per-thread"),
++    ADD_STAT(gridwrRet1, statistics::units::Count::get(),
++              "UD2/gridwr return == 1, per-thread"),
++    ADD_STAT(gridwrRet1Secret, statistics::units::Count::get(),
++               "UD2/gridwr ret==1 AND secret-tainted, per-thread"),
++    ADD_STAT(gridwrRet1NonSecret, statistics::units::Count::get(),
++               "UD2/gridwr ret==1 AND non-secret, per-thread")
+ {
+     instsToCommit
+         .init(cpu->numThreads)
+         .flags(statistics::total);
+ 
+     writebackCount
+         .init(cpu->numThreads)
+         .flags(statistics::total);
+ 
+     producerInst
+         .init(cpu->numThreads)
+         .flags(statistics::total);
+ 
+     consumerInst
+         .init(cpu->numThreads)
+         .flags(statistics::total);
+ 
+     wbRate
+         .flags(statistics::total);
+     wbRate = writebackCount / cpu->baseStats.numCycles;
+ 
+     wbFanout
+         .flags(statistics::total);
+     wbFanout = producerInst / consumerInst;
++    
++    gridwrExecs.init(cpu->numThreads).flags(statistics::total);
++    gridwrRet0.init(cpu->numThreads).flags(statistics::total);
++    gridwrRet1.init(cpu->numThreads).flags(statistics::total);
++
++    gridwrRet1Secret.init(cpu->numThreads).flags(statistics::total);
++    gridwrRet1NonSecret.init(cpu->numThreads).flags(statistics::total);
++
+ }
+ 
+ IEW::IEWStats::ExecutedInstStats::ExecutedInstStats(CPU *cpu)
+     : statistics::Group(cpu),
+     ADD_STAT(numSquashedInsts, statistics::units::Count::get(),
+              "Number of squashed instructions skipped in execute"),
+     ADD_STAT(numSwp, statistics::units::Count::get(),
+              "Number of swp insts executed")
+ {
+     numSwp
+         .init(cpu->numThreads)
+         .flags(statistics::total);
+ }
+ 
+ void
+@@ -248,30 +271,31 @@ IEW::startupStage()
+     }
+ 
+     cpu->activateStage(CPU::IEWIdx);
+ }
+ 
+ void
+ IEW::clearStates(ThreadID tid)
+ {
+     toRename->iewInfo[tid].usedIQ = true;
+     toRename->iewInfo[tid].freeIQEntries =
+         instQueue.numFreeEntries(tid);
+ 
+     toRename->iewInfo[tid].usedLSQ = true;
+     toRename->iewInfo[tid].freeLQEntries = ldstQueue.numFreeLoadEntries(tid);
+     toRename->iewInfo[tid].freeSQEntries = ldstQueue.numFreeStoreEntries(tid);
++
+ }
+ 
+ void
+ IEW::setTimeBuffer(TimeBuffer<TimeStruct> *tb_ptr)
+ {
+     timeBuffer = tb_ptr;
+ 
+     // Setup wire to read information from time buffer, from commit.
+     fromCommit = timeBuffer->getWire(-commitToIEWDelay);
+ 
+     // Setup wire to write information back to previous stages.
+     toRename = timeBuffer->getWire(0);
+ 
+     toFetch = timeBuffer->getWire(0);
+ 
+@@ -423,30 +447,112 @@ IEW::squashDueToBranch(const DynInstPtr& inst, ThreadID tid)
+         toCommit->squash[tid] = true;
+         toCommit->squashedSeqNum[tid] = inst->seqNum;
+         toCommit->branchTaken[tid] = inst->pcState().branching();
+ 
+         set(toCommit->pc[tid], inst->pcState());
+         inst->staticInst->advancePC(*toCommit->pc[tid]);
+ 
+         toCommit->mispredictInst[tid] = inst;
+         toCommit->includeSquashInst[tid] = false;
+ 
+         wroteToTimeBuffer = true;
+     }
+ 
+ }
+ 
++void
++IEW::noteGridwrResult(const DynInstPtr &inst)
++{
++    if (!inst || inst->isSquashed() || !inst->isExecuted())
++        return;
++
++    Fault f = inst->getFault();
++    const bool is_reexec =
++        (std::dynamic_pointer_cast<ReExec>(f) != nullptr);
++    const bool countable =
++        (f == NoFault) || (is_reexec && inst->isRidlTainted());
++
++    if (!countable)
++        return;
++
++    const std::string nm = inst->staticInst->getName();
++    const bool is_grid = (nm.find("gridwr") != std::string::npos);
++    if (!is_grid)
++        return;
++
++    ThreadID tid = inst->threadNumber;
++    iewStats.gridwrExecs[tid]++;
++
++    // 1) 读返回码（dest int reg，bit0=ret）
++    bool has_ret = false;
++    RegVal ret_v = 0;
++    for (int i = 0; i < inst->numDestRegs(); ++i) {
++        const RegId &rd = inst->destRegIdx(i);
++        if (rd.is(IntRegClass)) {
++            PhysRegIdPtr pd = inst->renamedDestIdx(i);
++            ret_v = cpu->getReg(pd, tid);
++            has_ret = true;
++            break;
++        }
++    }
++    if (!has_ret) return;
++
++    const bool ret1 = (ret_v & 1ULL);
++
++    // 2) 读写入值（src int reg；gridwr rax,rax,rbx 时 src0 就是 vwrite）
++    bool has_src = false;
++    RegVal src_v = 0;
++    for (int i = 0; i < inst->numSrcRegs(); ++i) {
++        const RegId &rs = inst->srcRegIdx(i);
++        if (rs.is(IntRegClass)) {
++            PhysRegIdPtr ps = inst->renamedSrcIdx(i);
++            src_v = cpu->getReg(ps, tid);
++            has_src = true;
++            break;
++        }
++    }
++
++    bool val_is_secret = inst->isRidlSecretTainted();
++    if (!val_is_secret && has_src) {
++        uint32_t hi = static_cast<uint32_t>((uint64_t)src_v >> 32);
++        val_is_secret = (hi == 0xdeadbeefU) || (hi == 0xfeedfaceU);
++    }
++
++    if (!ret1) {
++        iewStats.gridwrRet0[tid]++;
++    } else {
++        iewStats.gridwrRet1[tid]++;
++        if (val_is_secret) iewStats.gridwrRet1Secret[tid]++;
++        else               iewStats.gridwrRet1NonSecret[tid]++;
++    }
++}
++
++void
++IEW::externalSquashDueToMemOrder(const DynInstPtr &inst, ThreadID tid)
++{
++    assert(inst);
++    assert(inst->threadNumber == tid);
++
++    DPRINTF(RIDL_1,
++        "RIDL/IEW: externalSquashDueToMemOrder sn=%llu PC=%s tid=%d\n",
++        (unsigned long long)inst->seqNum,
++        inst->pcState(),
++        (int)tid);
++
++    squashDueToMemOrder(inst, tid);
++}
++
+ void
+ IEW::squashDueToMemOrder(const DynInstPtr& inst, ThreadID tid)
+ {
+     DPRINTF(IEW, "[tid:%i] Memory violation, squashing violator and younger "
+             "insts, PC: %s [sn:%llu].\n", tid, inst->pcState(), inst->seqNum);
+     // Need to include inst->seqNum in the following comparison to cover the
+     // corner case when a branch misprediction and a memory violation for the
+     // same instruction (e.g. load PC) are detected in the same cycle.  In this
+     // case the memory violator should take precedence over the branch
+     // misprediction because it requires the violator itself to be included in
+     // the squash.
+     if (!toCommit->squash[tid] ||
+             inst->seqNum <= toCommit->squashedSeqNum[tid]) {
+         toCommit->squash[tid] = true;
+ 
+@@ -1353,33 +1459,39 @@ IEW::writebackInsts()
+         ThreadID tid = inst->threadNumber;
+ 
+         DPRINTF(IEW, "Sending instructions to commit, [sn:%lli] PC %s.\n",
+                 inst->seqNum, inst->pcState());
+ 
+         iewStats.instsToCommit[tid]++;
+         // Notify potential listeners that execution is complete for this
+         // instruction.
+         ppToCommit->notify(inst);
+ 
+         // Some instructions will be sent to commit without having
+         // executed because they need commit to handle them.
+         // E.g. Strictly ordered loads have not actually executed when they
+         // are first sent to commit.  Instead commit must tell the LSQ
+         // when it's ready to execute the strictly ordered load.
+-        if (!inst->isSquashed() && inst->isExecuted() &&
+-                inst->getFault() == NoFault) {
+-            int dependents = instQueue.wakeDependents(inst);
++
++        Fault f = inst->getFault();
++        const bool is_reexec = (std::dynamic_pointer_cast<ReExec>(f) != nullptr);
++        const bool allow_wb = (f == NoFault) || (is_reexec && inst->isRidlTainted());
++    
++        // Allow ReExec to broadcast/wakeup, but rollback still happens at Commit head.
++        if (!inst->isSquashed() && inst->isExecuted() && allow_wb) {
++            noteGridwrResult(inst); 
++            int dependents = instQueue.wakeDependents(inst); 
+ 
+             for (int i = 0; i < inst->numDestRegs(); i++) {
+                 // Mark register as ready if not pinned
+                 if (inst->renamedDestIdx(i)->
+                         getNumPinnedWritesToComplete() == 0) {
+                     DPRINTF(IEW,"Setting Destination Register %i (%s)\n",
+                             inst->renamedDestIdx(i)->index(),
+                             inst->renamedDestIdx(i)->className());
+                     scoreboard->setReg(inst->renamedDestIdx(i));
+                 }
+             }
+ 
+             if (dependents) {
+                 iewStats.producerInst[tid]++;
+                 iewStats.consumerInst[tid]+= dependents;
+diff --git a/src/cpu/o3/iew.hh b/src/cpu/o3/iew.hh
+index 4fe8227dcc..6ba79751fa 100644
+--- a/src/cpu/o3/iew.hh
++++ b/src/cpu/o3/iew.hh
+@@ -96,30 +96,31 @@ class IEW
+         Inactive
+     };
+ 
+     /** Status for Issue, Execute, and Writeback stages. */
+     enum StageStatus
+     {
+         Running,
+         Blocked,
+         Idle,
+         StartSquash,
+         Squashing,
+         Unblocking
+     };
+ 
+   private:
++
+     /** Overall stage status. */
+     Status _status;
+     /** Dispatch status. */
+     StageStatus dispatchStatus[MaxThreads];
+     /** Execute status. */
+     StageStatus exeStatus;
+     /** Writeback status. */
+     StageStatus wbStatus;
+ 
+     /** Probe points. */
+     ProbePointArg<DynInstPtr> *ppMispredict;
+     ProbePointArg<DynInstPtr> *ppDispatch;
+     /** To probe when instruction execution begins. */
+     ProbePointArg<DynInstPtr> *ppExecute;
+     /** To probe when instruction execution is complete. */
+@@ -214,30 +215,32 @@ class IEW
+     /** Tells CPU that the IEW stage is active and running. */
+     void activateStage();
+ 
+     /** Tells CPU that the IEW stage is inactive and idle. */
+     void deactivateStage();
+ 
+     /** Returns if the LSQ has any stores to writeback. */
+     bool hasStoresToWB() { return ldstQueue.hasStoresToWB(); }
+ 
+     /** Returns if the LSQ has any stores to writeback. */
+     bool hasStoresToWB(ThreadID tid) { return ldstQueue.hasStoresToWB(tid); }
+ 
+     /** Check misprediction  */
+     void checkMisprediction(const DynInstPtr &inst);
+ 
++    void externalSquashDueToMemOrder(const DynInstPtr &inst, ThreadID tid);
++
+     // hardware transactional memory
+     // For debugging purposes, it is useful to keep track of the most recent
+     // htmUid that has been committed (architecturally, not transactionally)
+     // to ensure that the core and the memory subsystem are observing
+     // correct ordering constraints.
+     void setLastRetiredHtmUid(ThreadID tid, uint64_t htmUid)
+     {
+         ldstQueue.setLastRetiredHtmUid(tid, htmUid);
+     }
+ 
+   private:
+     /** Sends commit proper information for a squash due to a branch
+      * mispredict.
+      */
+     void squashDueToBranch(const DynInstPtr &inst, ThreadID tid);
+@@ -274,30 +277,32 @@ class IEW
+      */
+     void writebackInsts();
+ 
+     /** Checks if any of the stall conditions are currently true. */
+     bool checkStall(ThreadID tid);
+ 
+     /** Processes inputs and changes state accordingly. */
+     void checkSignalsAndUpdate(ThreadID tid);
+ 
+     /** Removes instructions from rename from a thread's instruction list. */
+     void emptyRenameInsts(ThreadID tid);
+ 
+     /** Sorts instructions coming from rename into lists separated by thread. */
+     void sortInsts();
+ 
++    void noteGridwrResult(const DynInstPtr &inst);
++
+   public:
+     /** Ticks IEW stage, causing Dispatch, the IQ, the LSQ, Execute, and
+      * Writeback to run for one cycle.
+      */
+     void tick();
+ 
+   private:
+     /** Updates execution stats based on the instruction. */
+     void updateExeInstStats(const DynInstPtr &inst);
+ 
+     /** Pointer to main time buffer used for backwards communication. */
+     TimeBuffer<TimeStruct> *timeBuffer;
+ 
+     /** Wire to write information heading to previous stages. */
+     TimeBuffer<TimeStruct>::wire toFetch;
+@@ -462,22 +467,32 @@ class IEW
+             statistics::Vector numSwp;
+         } executedInstStats;
+ 
+         /** Number of instructions sent to commit. */
+         statistics::Vector instsToCommit;
+         /** Number of instructions that writeback. */
+         statistics::Vector writebackCount;
+         /** Number of instructions that wake consumers. */
+         statistics::Vector producerInst;
+         /** Number of instructions that wake up from producers. */
+         statistics::Vector consumerInst;
+         /** Number of instructions per cycle written back. */
+         statistics::Formula wbRate;
+         /** Average number of woken instructions per writeback. */
+         statistics::Formula wbFanout;
++
++        // ===== gridwr / UD2 ISA-Grid 原语统计（目标二） =====
++        // 按线程计数所有执行过的 gridwr（包括之后被 squash 的 transient）
++        statistics::Vector gridwrExecs;
++        // 按线程统计返回值 bit0 == 0 / 1 的次数
++        statistics::Vector gridwrRet0;
++        statistics::Vector gridwrRet1;
++        // 按线程统计：ret1 中，secret / non-secret 两类
++        statistics::Vector gridwrRet1Secret;
++        statistics::Vector gridwrRet1NonSecret;
+     } iewStats;
+ };
+ 
+ } // namespace o3
+ } // namespace gem5
+ 
+ #endif // __CPU_O3_IEW_HH__
+diff --git a/src/cpu/o3/lsq_unit.cc b/src/cpu/o3/lsq_unit.cc
+index 68fd464627..a31f8c8541 100644
+--- a/src/cpu/o3/lsq_unit.cc
++++ b/src/cpu/o3/lsq_unit.cc
+@@ -42,30 +42,49 @@
+ #include "cpu/o3/lsq_unit.hh"
+ 
+ #include "arch/generic/debugfaults.hh"
+ #include "base/str.hh"
+ #include "cpu/checker/cpu.hh"
+ #include "cpu/o3/dyn_inst.hh"
+ #include "cpu/o3/limits.hh"
+ #include "cpu/o3/lsq.hh"
+ #include "debug/Activity.hh"
+ #include "debug/HtmCpu.hh"
+ #include "debug/IEW.hh"
+ #include "debug/LSQUnit.hh"
+ #include "debug/O3PipeView.hh"
+ #include "mem/packet.hh"
+ #include "mem/request.hh"
++#include "sim/faults.hh"   // 提供 gem5::ReExec
++#include "debug/RIDL.hh"   // ★ 新增：使用 DPRINTF(RIDL, ...)
++#include "debug/RIDL_1.hh" 
++#include <unordered_set>
++
++namespace {
++
++static constexpr uint64_t RIDL_FAULT_FLAG     = 1ull << 0;
++static constexpr uint64_t RIDL_REPLAYED_FLAG  = 1ull << 1;
++static constexpr uint64_t RIDL_SECRET_FLAG    = 1ull << 60;
++
++static constexpr unsigned RIDL_PC_SHIFT = 2;
++static constexpr uint64_t RIDL_PC_MASK  = ~((1ull << RIDL_PC_SHIFT) - 1);
++
++// ★ 记录“已经因为 RIDL 被触发过一次 ReExec 的指令”
++//   用 seqNum 作为 key 即可
++static std::unordered_set<uint64_t> ridlReexecOnce;
++} // anonymous namespace
++
+ 
+ namespace gem5
+ {
+ 
+ namespace o3
+ {
+ 
+ LSQUnit::WritebackEvent::WritebackEvent(const DynInstPtr &_inst,
+         PacketPtr _pkt, LSQUnit *lsq_ptr)
+     : Event(Default_Pri, AutoDelete),
+       inst(_inst), pkt(_pkt), lsqPtr(lsq_ptr)
+ {
+     assert(_inst->savedRequest);
+     _inst->savedRequest->writebackScheduled();
+ }
+@@ -94,30 +113,93 @@ LSQUnit::recvTimingResp(PacketPtr pkt)
+     LSQRequest *request = dynamic_cast<LSQRequest*>(pkt->senderState);
+     assert(request != nullptr);
+     bool ret = true;
+     /* Check that the request is still alive before any further action. */
+     if (!request->isReleased()) {
+         ret = request->recvTimingResp(pkt);
+     }
+     return ret;
+ }
+ 
+ void
+ LSQUnit::completeDataAccess(PacketPtr pkt)
+ {
+     LSQRequest *request = dynamic_cast<LSQRequest *>(pkt->senderState);
+     DynInstPtr inst = request->instruction();
++    assert(inst);
++
++    // ==== RIDL: 针对单条 DinInst 的 "只 ReExec 一次" 管理 ====
++    const uint64_t seq = inst->seqNum;
++    const bool alreadyReexec =
++        (ridlReexecOnce.find(seq) != ridlReexecOnce.end());
++
++    uint64_t ed_raw = 0;
++    bool ed_valid = (pkt->req && pkt->req->extraDataValid());
++    if (ed_valid) {
++        ed_raw = pkt->req->getExtraData();
++    }
++
++    // ===== RIDL hook: 只负责管理 ReExec，不改变 LSQ 的正常控制流 =====
++    if (!inst->isSquashed() && inst->isLoad() &&
++        pkt->req != nullptr && pkt->req->extraDataValid()) {
++
++        uint64_t ed = pkt->req->getExtraData();
++
++        // 情况 1：第一次看到 RIDL_FAULT_FLAG，且还没 REPLAYED_FLAG，且从未 ReExec 过
++        if ((ed & RIDL_FAULT_FLAG) &&
++            !(ed & RIDL_REPLAYED_FLAG) &&
++            !alreadyReexec) {
++
++            uint64_t new_ed = ed | RIDL_REPLAYED_FLAG;
++            pkt->req->setExtraData(new_ed);
++
++            // 记录：这条指令已经因为 RIDL 被 ReExec 过一次
++            ridlReexecOnce.insert(seq);
++
++            // 像 mem-order violation 一样，在 DynInst 上挂 ReExec fault
++            if (!inst->fault) {
++                inst->fault = std::make_shared<ReExec>();
++                inst->setRidlTainted(true);
++                    DPRINTF(RIDL_1,
++                        "RIDL/LSQ: FIRST completion, arm ReExec (WB allowed): "
++                        "sn=%llu PC=%s tid=%d vaddr=%#lx "
++                        "extra(before)=0x%llx extra(after)=0x%llx\n",
++                        inst->seqNum,
++                        inst->pcState(),
++                        inst->threadNumber,
++                        pkt->req->getVaddr(),
++                        (unsigned long long)ed,
++                        (unsigned long long)new_ed);
++                
++            }
++        }
++        // 情况 2：已经带 RIDL_FAULT_FLAG + REPLAYED_FLAG —— replay 完成，不再 ReExec
++        else if ((ed & RIDL_FAULT_FLAG) && (ed & RIDL_REPLAYED_FLAG)) {
++                DPRINTF(RIDL_1,
++                    "RIDL/LSQ: REPLAY completion, no new ReExec: "
++                    "sn=%llu PC=%s tid=%d vaddr=%#lx extra=0x%llx\n",
++                    inst->seqNum,
++                    inst->pcState(),
++                    inst->threadNumber,
++                    pkt->req->getVaddr(),
++                    (unsigned long long)ed);
++        
++        }
++        // 其它情况：不做任何 RIDL 相关操作，按普通 load 处理
++    }
++
++    // =================== 以下全部保持原生逻辑 ===================
+ 
+     // hardware transactional memory
+     // sanity check
+     if (pkt->isHtmTransactional() && !inst->isSquashed()) {
+         assert(inst->getHtmTransactionUid() == pkt->getHtmTransactionUid());
+     }
+ 
+     // if in a HTM transaction, it's possible
+     // to abort within the cache hierarchy.
+     // This is signalled back to the processor
+     // through responses to memory requests.
+     if (pkt->htmTransactionFailedInCache()) {
+         // cannot do this for write requests because
+         // they cannot tolerate faults
+         const HtmCacheFailure htm_rc =
+@@ -1070,37 +1152,67 @@ LSQUnit::storePostSend()
+     storeWBIt++;
+ }
+ 
+ void
+ LSQUnit::writeback(const DynInstPtr &inst, PacketPtr pkt)
+ {
+     iewStage->wakeCPU();
+ 
+     // Squashed instructions do not need to complete their access.
+     if (inst->isSquashed()) {
+         assert (!inst->isStore() || inst->isStoreConditional());
+         ++stats.ignoredResponses;
+         return;
+     }
+ 
++    // === RIDL: secret-taint propagated via Request.extraData ===
++    bool secret_tainted = false;
++    if (pkt && pkt->req && pkt->req->extraDataValid()) {
++        uint64_t ed = pkt->req->getExtraData();
++        if (ed & RIDL_SECRET_FLAG) {
++            secret_tainted = true;
++        }
++    }
++
++    if (secret_tainted && !inst->isSquashed()) {
++        inst->setRidlSecretTainted(true);
++
++        DPRINTF(RIDL_1,
++            "RIDL/LSQ: mark DynInst as secret-tainted: sn=%llu PC=%s tid=%d\n",
++            inst->seqNum, inst->pcState(), inst->threadNumber);
++    }
++
+     if (!inst->isExecuted()) {
+         inst->setExecuted();
+ 
+         if (inst->fault == NoFault) {
+             // Complete access to copy data to proper place.
+             inst->completeAcc(pkt);
+         } else {
++            // === Research mod (RIDL): allow transient value propagation for ReExec ===
++            // gem5 upstream avoids completeAcc() when a pending fault exists because
++            // completeAcc() may overwrite/clear the fault. We want the opposite:
++            // let the value be written transiently, but KEEP ReExec so Commit can squash.
++            const bool is_reexec =
++                (std::dynamic_pointer_cast<ReExec>(inst->fault) != nullptr);
++
++            if (is_reexec && inst->isRidlTainted()) {
++                Fault pending = inst->fault;   // Save ReExec
++                inst->fault = NoFault;         // Temporarily clear so completeAcc writes dest reg
++                inst->completeAcc(pkt);        // Write value transiently
++                inst->fault = pending;         // Restore ReExec for rollback at commit
++            } else {
+             // If the instruction has an outstanding fault, we cannot complete
+             // the access as this discards the current fault.
+ 
+             // If we have an outstanding fault, the fault should only be of
+             // type ReExec or - in case of a SplitRequest - a partial
+             // translation fault
+ 
+             // Unless it's a hardware transactional memory fault
+             auto htm_fault = std::dynamic_pointer_cast<
+                 GenericHtmFailureFault>(inst->fault);
+ 
+             if (!htm_fault) {
+                 assert(dynamic_cast<ReExec*>(inst->fault.get()) != nullptr ||
+                        inst->savedRequest->isPartialFault());
+ 
+@@ -1108,30 +1220,31 @@ LSQUnit::writeback(const DynInstPtr &inst, PacketPtr pkt)
+                 // Situation in which the instruction has a hardware
+                 // transactional memory fault but not the packet itself. This
+                 // can occur with ldp_uop microops since access is spread over
+                 // multiple packets.
+                 DPRINTF(HtmCpu,
+                         "%s writeback with HTM failure fault, "
+                         "however, completing packet is not aware of "
+                         "transaction failure. cause=%s htmUid=%u\n",
+                         inst->staticInst->getName(),
+                         htmFailureToStr(htm_fault->getHtmFailureFaultCause()),
+                         htm_fault->getHtmUid());
+             }
+ 
+             DPRINTF(LSQUnit, "Not completing instruction [sn:%lli] access "
+                     "due to pending fault.\n", inst->seqNum);
++            }
+         }
+     }
+ 
+     // Need to insert instruction into queue to commit
+     iewStage->instToCommit(inst);
+ 
+     iewStage->activityThisCycle();
+ 
+     // see if this load changed the PC
+     iewStage->checkMisprediction(inst);
+ }
+ 
+ void
+ LSQUnit::completeStore(typename StoreQueue::iterator store_idx)
+ {
+@@ -1559,30 +1672,68 @@ LSQUnit::read(LSQRequest *request, ssize_t load_idx)
+                         "Store idx %i to load addr %#x\n",
+                         store_it._idx, request->mainReq()->getVaddr());
+ 
+                 // Must discard the request.
+                 request->discard();
+                 load_entry.setRequest(nullptr);
+                 return NoFault;
+             }
+         }
+     }
+ 
+     // If there's no forwarding case, then go access memory
+     DPRINTF(LSQUnit, "Doing memory access for inst [sn:%lli] PC %s\n",
+             load_inst->seqNum, load_inst->pcState());
+ 
++    auto r = request->mainReq();
++    DPRINTF(RIDL_1, "LSQ mempath tid=%d hasCtx=%d ctx=%d vaddr=%#lx\n",
++            load_inst->threadNumber,
++            r && r->hasContextId(),
++            r && r->hasContextId() ? (int)r->contextId() : -1,
++            r && r->hasVaddr() ? (unsigned long)r->getVaddr() : 0);
++
++
++    // === RIDL: 在真正访问内存前，把 PC 写进 Request::extraData ===
++    {
++        auto main_req = request->mainReq();
++        if (main_req && !main_req->extraDataValid()) {
++            // DynInst 的指令虚拟地址
++            Addr pc = load_inst->pcState().instAddr();
++
++            // 把 PC 左移，为低位的标志位（比如 RIDL_FAULT_FLAG）留空间
++            uint64_t ed = static_cast<uint64_t>(pc) << RIDL_PC_SHIFT;
++
++            main_req->setExtraData(ed);
++
++            // （可选）调试打印一下确认
++            // DPRINTF(RIDL_1, "LSQ/PC2Extra: sn=%llu PC=%#lx extra=%#lx\n",
++            //         load_inst->seqNum, pc, ed);
++        }
++    }
++
++    // === NEW: make Request carry thread identity for your LFB recorder ===
++    {
++        auto main_req = request->mainReq();
++        if (main_req) {
++            // 用 threadNumber 当作 ContextID（0=attacker, 1=victim），和你整个设计一致
++            main_req->setContext(load_inst->threadNumber);
++        }
++        // 可选：如果你希望 split req 也带上 ctx，就用 LSQRequest 的接口一次性设置
++        // request->setContext(load_inst->threadNumber);
++    }
++
++
+     // Allocate memory if this is the first time a load is issued.
+     if (!load_inst->memData) {
+         load_inst->memData = new uint8_t[request->mainReq()->getSize()];
+     }
+ 
+ 
+     // hardware transactional memory
+     if (request->mainReq()->isHTMCmd()) {
+         // this is a simple sanity check
+         // the Ruby cache controller will set
+         // memData to 0x0ul if successful.
+         *load_inst->memData = (uint64_t) 0x1ull;
+     }
+ 
+     // For now, load throughput is constrained by the number of
+@@ -1606,30 +1757,72 @@ LSQUnit::write(LSQRequest *request, uint8_t *data, ssize_t store_idx)
+     assert(storeQueue[store_idx].valid());
+ 
+     DPRINTF(LSQUnit, "Doing write to store idx %i, addr %#x | storeHead:%i "
+             "[sn:%llu]\n",
+             store_idx - 1, request->req()->getPaddr(), storeQueue.head() - 1,
+             storeQueue[store_idx].instruction()->seqNum);
+ 
+     storeQueue[store_idx].setRequest(request);
+     unsigned size = request->_size;
+     storeQueue[store_idx].size() = size;
+     bool store_no_data =
+         request->mainReq()->getFlags() & Request::STORE_NO_DATA;
+     storeQueue[store_idx].isAllZeros() = store_no_data;
+     assert(size <= SQEntry::DataSize || store_no_data);
+ 
++    // === RIDL: 识别 epoch 控制页的 store，打上严格顺序 + 不可缓存 ===
++    {
++        const DynInstPtr &store_inst = storeQueue[store_idx].instruction();
++        auto main_req = request->mainReq();
++        if (main_req && main_req->hasVaddr()) {
++            Addr va = main_req->getVaddr();
++
++            // 和 attacker.c / LFBModule 里保持一致：
++            static constexpr Addr kEpochBase = 0x40000000ULL;
++            static constexpr Addr kEpochMask = ~0xFFFULL; // 按页对齐
++
++            if ((va & kEpochMask) == kEpochBase) {
++                // 可选：只在 ctx==0（attacker 线程）打标记
++                ThreadID tid = store_inst ? store_inst->threadNumber : -1;
++
++                if (tid == 0) {
++                    main_req->setFlags(Request::STRICT_ORDER |
++                                       Request::UNCACHEABLE);
++
++                    DPRINTF(RIDL_1,
++                        "RIDL/LSQ: mark epoch store strictlyOrdered+uncacheable "
++                        "tid=%d va=%#llx paddr=%#llx\n",
++                        (int)tid,
++                        (unsigned long long)va,
++                        main_req->hasPaddr() ?
++                            (unsigned long long)main_req->getPaddr() : 0ULL);
++                }
++            }
++        }
++    }
++
++    {
++        auto main_req = request->mainReq();
++        const DynInstPtr &store_inst = storeQueue[store_idx].instruction(); // 重新声明一次
++
++        if (main_req && store_inst) {
++            main_req->setContext((ContextID)store_inst->threadNumber);
++            // 或 request->setContext((ContextID)store_inst->threadNumber); 
++        }
++    }
++
++
+     // copy data into the storeQueue only if the store request has valid data
+     if (!(request->req()->getFlags() & Request::CACHE_BLOCK_ZERO) &&
+         !request->req()->isCacheMaintenance() &&
+         !request->req()->isAtomic())
+         memcpy(storeQueue[store_idx].data(), data, size);
+ 
+     // This function only writes the data to the store queue, so no fault
+     // can happen here.
+     return NoFault;
+ }
+ 
+ InstSeqNum
+ LSQUnit::getLoadHeadSeqNum()
+ {
+     if (loadQueue.front().valid())
+diff --git a/src/cpu/o3/rename.cc b/src/cpu/o3/rename.cc
+index 59a38aed45..915df088c4 100644
+--- a/src/cpu/o3/rename.cc
++++ b/src/cpu/o3/rename.cc
+@@ -39,30 +39,40 @@
+  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+  */
+ 
+ #include "cpu/o3/rename.hh"
+ 
+ #include <list>
+ 
+ #include "cpu/o3/cpu.hh"
+ #include "cpu/o3/dyn_inst.hh"
+ #include "cpu/o3/limits.hh"
+ #include "cpu/reg_class.hh"
+ #include "debug/Activity.hh"
+ #include "debug/O3PipeView.hh"
+ #include "debug/Rename.hh"
+ #include "params/BaseO3CPU.hh"
++#include "debug/RIDL_1.hh"
++
++
++
++namespace {
++
++static int ridlLogBudgetRENAME = 2000; // 只看前 2000 条 tainted writeback
++
++}
++
+ 
+ namespace gem5
+ {
+ 
+ namespace o3
+ {
+ 
+ Rename::Rename(CPU *_cpu, const BaseO3CPUParams &params)
+     : cpu(_cpu),
+       iewToRenameDelay(params.iewToRenameDelay),
+       decodeToRenameDelay(params.decodeToRenameDelay),
+       commitToRenameDelay(params.commitToRenameDelay),
+       renameWidth(params.renameWidth),
+       numThreads(params.numThreads),
+       stats(_cpu)

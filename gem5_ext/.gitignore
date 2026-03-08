@@ -1,0 +1,4 @@
+hw_ip/
+programs/
+gem5_device/c17_dev/__pycache__
+commit.sh

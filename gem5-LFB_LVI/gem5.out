@@ -1,0 +1,66 @@
+Global frequency set at 1000000000000 ticks per second
+src/arch/riscv/isa.cc:276: info: RVV enabled, VLEN = 256 bits, ELEN = 64 bits
+src/arch/riscv/isa.cc:276: info: RVV enabled, VLEN = 256 bits, ELEN = 64 bits
+src/base/statistics.hh:279: warn: One of the stats is a legacy stat. Legacy stat is a stat that does not belong to any statistics::Group. Legacy stat is deprecated.
+system.remote_gdb: Listening for connections on port 7000
+src/mem/coherent_xbar.cc:140: warn: CoherentXBar system.membus has no snooping ports attached!
+src/sim/power_state.cc:105: warn: PowerState: Already in the requested power state, request ignored
+gem5 Simulator System.  https://www.gem5.org
+gem5 is copyrighted software; use the --copyright option for details.
+
+gem5 version 24.0.0.1
+gem5 compiled Dec  2 2025 11:06:13
+gem5 started Dec  2 2025 11:50:57
+gem5 executing on dangbh-container, pid 1165561
+command line: ./build/RISCV/gem5.opt --debug-flags=RIDL_1 --debug-file=lfb.log --stats-file=stats.txt /home/dangbh/Desktop/try2/configs/run_lfb.py
+
+=== Begin simulation ===
+warn: lfb_bridge.slave is deprecated. `slave` is now called `cpu_side_port`
+warn: lfb_bridge.master is deprecated. `master` is now called `mem_side_port`
+warn: rounding error > tolerance
+    58.207661 rounded to 58
+warn: rounding error > tolerance
+    58.207661 rounded to 58
+warn: No dot file generated. Please install pydot to generate the dot file and pdf.
+warn: rounding error > tolerance
+    58.207661 rounded to 58
+src/sim/simulate.cc:199: info: Entering event queue @ 0.  Starting simulation...
+src/sim/faults.cc:102: panic: panic condition !handled && !tc->getSystemPtr()->trapToGdb(GDBSignal::SEGV, tc->contextId()) occurred: Page table fault when accessing virtual address 0
+Memory Usage: 1180924 KBytes
+Program aborted at tick 36018500
+--- BEGIN LIBC BACKTRACE ---
+./build/RISCV/gem5.opt(_ZN4gem515print_backtraceEv+0x30)[0x55deed9a4e60]
+./build/RISCV/gem5.opt(_ZN4gem512abortHandlerEi+0x4c)[0x55deed9ca66c]
+/usr/lib/x86_64-linux-gnu/libpthread.so.0(+0x14420)[0x7f4e0cd8d420]
+/usr/lib/x86_64-linux-gnu/libc.so.6(gsignal+0xcb)[0x7f4e0bf9100b]
+/usr/lib/x86_64-linux-gnu/libc.so.6(abort+0x12b)[0x7f4e0bf70859]
+./build/RISCV/gem5.opt(+0xd89ed5)[0x55deece79ed5]
+./build/RISCV/gem5.opt(_ZN4gem521GenericPageTableFault6invokeEPNS_13ThreadContextERKNS_14RefCountingPtrINS_10StaticInstEEE+0xe5)[0x55deeda3ad45]
+./build/RISCV/gem5.opt(_ZN4gem52o36Commit10commitHeadERKNS_14RefCountingPtrINS0_7DynInstEEEj+0xc70)[0x55deedcfa630]
+./build/RISCV/gem5.opt(_ZN4gem52o36Commit11commitInstsEv+0x32c)[0x55deedcfbc4c]
+./build/RISCV/gem5.opt(_ZN4gem52o36Commit6commitEv+0x9b0)[0x55deedcfd3c0]
+./build/RISCV/gem5.opt(_ZN4gem52o36Commit4tickEv+0xbf)[0x55deedcfd7cf]
+./build/RISCV/gem5.opt(_ZN4gem52o33CPU4tickEv+0x15a)[0x55deedd0b98a]
+./build/RISCV/gem5.opt(_ZN4gem510EventQueue10serviceOneEv+0xc2)[0x55deed9bac92]
+./build/RISCV/gem5.opt(_ZN4gem59doSimLoopEPNS_10EventQueueE+0x70)[0x55deed9e6100]
+./build/RISCV/gem5.opt(_ZN4gem58simulateEm+0x28b)[0x55deed9e678b]
+./build/RISCV/gem5.opt(+0x1e74520)[0x55deedf64520]
+./build/RISCV/gem5.opt(+0xdc7218)[0x55deeceb7218]
+/usr/lib/x86_64-linux-gnu/libpython3.8.so.1.0(+0x2a8748)[0x7f4e0d044748]
+/usr/lib/x86_64-linux-gnu/libpython3.8.so.1.0(_PyEval_EvalFrameDefault+0x8dd8)[0x7f4e0ce19f48]
+/usr/lib/x86_64-linux-gnu/libpython3.8.so.1.0(_PyEval_EvalCodeWithName+0x8fb)[0x7f4e0cf66e4b]
+/usr/lib/x86_64-linux-gnu/libpython3.8.so.1.0(_PyFunction_Vectorcall+0x94)[0x7f4e0d044124]
+/usr/lib/x86_64-linux-gnu/libpython3.8.so.1.0(+0x74d6d)[0x7f4e0ce10d6d]
+/usr/lib/x86_64-linux-gnu/libpython3.8.so.1.0(_PyEval_EvalFrameDefault+0x7d86)[0x7f4e0ce18ef6]
+/usr/lib/x86_64-linux-gnu/libpython3.8.so.1.0(_PyEval_EvalCodeWithName+0x8fb)[0x7f4e0cf66e4b]
+/usr/lib/x86_64-linux-gnu/libpython3.8.so.1.0(PyEval_EvalCodeEx+0x42)[0x7f4e0cf671d2]
+/usr/lib/x86_64-linux-gnu/libpython3.8.so.1.0(PyEval_EvalCode+0x1f)[0x7f4e0cf675bf]
+/usr/lib/x86_64-linux-gnu/libpython3.8.so.1.0(+0x1cfc01)[0x7f4e0cf6bc01]
+/usr/lib/x86_64-linux-gnu/libpython3.8.so.1.0(+0x25f547)[0x7f4e0cffb547]
+/usr/lib/x86_64-linux-gnu/libpython3.8.so.1.0(+0x74d6d)[0x7f4e0ce10d6d]
+/usr/lib/x86_64-linux-gnu/libpython3.8.so.1.0(_PyEval_EvalFrameDefault+0x12fd)[0x7f4e0ce1246d]
+/usr/lib/x86_64-linux-gnu/libpython3.8.so.1.0(+0x8006b)[0x7f4e0ce1c06b]
+/usr/lib/x86_64-linux-gnu/libpython3.8.so.1.0(PyVectorcall_Call+0x60)[0x7f4e0d044840]
+--- END LIBC BACKTRACE ---
+For more info on how to address this issue, please visit https://www.gem5.org/documentation/general_docs/common-errors/ 
+

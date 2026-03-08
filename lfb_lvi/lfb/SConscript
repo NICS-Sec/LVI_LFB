@@ -1,0 +1,10 @@
+# SConscript inside extras path lfb/
+Import('*')
+
+DebugFlag('LFB')   # 供 DPRINTF(LFB, ...) 使用
+DebugFlag('RIDL')
+DebugFlag('RIDL_LEAK')
+DebugFlag('RIDL_1')
+
+SimObject('lfb_module.py', sim_objects=['LFBModule'])
+Source('lfb_module.cc')

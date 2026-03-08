@@ -1,0 +1,15 @@
+Import('*')
+
+# SimObject('Sc_Adder.py')
+SimObject('SC_Adder.py', sim_objects=['SC_Adder'])
+Source('SC_Adder.cc')
+
+# SimObject('Sc_DeviceAdder.py')
+SimObject('SC_DeviceAdder.py', sim_objects=['SC_DeviceAdder', 'SC_eDriver'])
+Source('SC_DeviceAdder.cc')
+Source('sc_edriver.cc')
+
+DebugFlag('ScAdder', 'A simple debug flag for systemc device object')
+DebugFlag('ScDevice', 'A simple debug flag for systemc device object')
+
+

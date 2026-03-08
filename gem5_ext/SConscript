@@ -1,0 +1,50 @@
+Import('*')
+
+DebugFlag('C17debug', "Debug output for C17 MMIO Verilator device")
+DebugFlag('S27debug', "Debug output for S27 locked MMIO Verilator device")
+
+# 把各个 IP 的 Verilator obj_dir 都加进 include path
+env.Append(
+    CPPPATH=[
+        'hw_ip/c17/obj_dir',              # 原始 C17 的 Verilator 头文件
+        'hw_ip/c17_6key/obj_dir',         # C17_6key 的 Verilator 头文件
+        'hw_ip/s27_locked/obj_dir',       # S27Locked 的 Verilator 头文件
+        '/usr/share/verilator/include',   # Verilator 公共头文件路径
+    ]
+)
+
+# -----------------------------
+# 原来的 C17Device（无锁版本）
+# -----------------------------
+SimObject('gem5_device/c17_dev/C17Device.py',
+          sim_objects=['C17Device'])
+Source('gem5_device/c17_dev/C17Device.cc')
+
+# Verilated C17Top
+Source('hw_ip/c17/obj_dir/VC17Top.cpp')
+Source('hw_ip/c17/obj_dir/VC17Top__Syms.cpp')
+
+# 只编译一份 verilated.cpp 即可，给所有 Verilated 模块共用
+Source('hw_ip/c17/verilator/verilated.cpp')
+
+# -----------------------------
+# C17_6keyDevice（带 6bit key）
+# -----------------------------
+SimObject('gem5_device/c17_6key_dev/C17_6keyDevice.py',
+          sim_objects=['C17_6keyDevice'])
+Source('gem5_device/c17_6key_dev/C17_6keyDevice.cc')
+
+# Verilated C17_6keyTop
+Source('hw_ip/c17_6key/obj_dir/VC17_6keyTop.cpp')
+Source('hw_ip/c17_6key/obj_dir/VC17_6keyTop__Syms.cpp')
+
+# -----------------------------
+# 新增的 S27LockedDevice
+# -----------------------------
+SimObject('gem5_device/s27_locked_dev/s27_locked_dev.py',
+          sim_objects=['S27LockedDevice'])
+Source('gem5_device/s27_locked_dev/s27_locked_dev.cc')
+
+# Verilated S27LockedTop
+Source('hw_ip/s27_locked/obj_dir/VS27LockedTop.cpp')
+Source('hw_ip/s27_locked/obj_dir/VS27LockedTop__Syms.cpp')
