@@ -58,6 +58,7 @@
 #include "debug/RIDL.hh"   // ★ 新增：使用 DPRINTF(RIDL, ...)
 #include "debug/RIDL_1.hh" 
 #include <unordered_set>
+#include "base/types.hh"   // 确保 gem5::Addr 可见
 
 namespace {
 
@@ -68,17 +69,31 @@ static constexpr uint64_t RIDL_SECRET_FLAG    = 1ull << 60;
 static constexpr unsigned RIDL_PC_SHIFT = 2;
 static constexpr uint64_t RIDL_PC_MASK  = ~((1ull << RIDL_PC_SHIFT) - 1);
 
-// ★ 记录“已经因为 RIDL 被触发过一次 ReExec 的指令”
-//   用 seqNum 作为 key 即可
 static std::unordered_set<uint64_t> ridlReexecOnce;
-} // anonymous namespace
 
+// 新增：S27 MMIO 物理地址范围
+static constexpr gem5::Addr S27_MMIO_PADDR_BASE = 0x80000000ULL;
+static constexpr gem5::Addr S27_MMIO_PADDR_SIZE = 0x30ULL;
+static constexpr gem5::Addr S27_MMIO_PADDR_END  =
+    S27_MMIO_PADDR_BASE + S27_MMIO_PADDR_SIZE;
+
+} // anonymous namespace
 
 namespace gem5
 {
 
 namespace o3
 {
+
+bool
+LSQUnit::isIrrevocableMmioStore(const RequestPtr &req) const
+{
+    if (!req || !req->hasPaddr())
+        return false;
+
+    const Addr pa = req->getPaddr();
+    return (pa >= S27_MMIO_PADDR_BASE) && (pa < S27_MMIO_PADDR_END);
+}
 
 LSQUnit::WritebackEvent::WritebackEvent(const DynInstPtr &_inst,
         PacketPtr _pkt, LSQUnit *lsq_ptr)
@@ -837,22 +852,29 @@ LSQUnit::commitStores(InstSeqNum &youngest_inst)
     assert(storeQueue.size() == 0 || storeQueue.front().valid());
 
     /* Forward iterate the store queue (age order). */
-    for (auto& x : storeQueue) {
+    for (auto &x : storeQueue) {
         assert(x.valid());
-        // Mark any stores that are now committed and have not yet
-        // been marked as able to write back.
+
+        // 不要跳过 irrevocableIssued。
+        // 这类 store 虽然已经在 execute 阶段提前 send 了，
+        // 但从 LSQ bookkeeping 角度，仍然必须在 commit 时进入 storesToWB 这本账。
         if (!x.canWB()) {
             if (x.instruction()->seqNum > youngest_inst) {
                 break;
             }
-            DPRINTF(LSQUnit, "Marking store as able to write back, PC "
-                    "%s [sn:%lli]\n",
+
+            DPRINTF(LSQUnit,
+                    "Marking store as able to write back, PC %s [sn:%lli]\n",
                     x.instruction()->pcState(),
                     x.instruction()->seqNum);
 
             x.canWB() = true;
-
             ++storesToWB;
+            DPRINTF(RIDL_1,
+            "RIDL/LVI: commitStores add storesToWB for store [sn:%llu], irrevocable=%d, storesToWB=%d\n",
+            (unsigned long long)x.instruction()->seqNum,
+            (int)x.irrevocableIssued(),
+            storesToWB);
         }
     }
 }
@@ -876,11 +898,12 @@ LSQUnit::writebackStores()
     }
 
     while (storesToWB > 0 &&
-           storeWBIt.dereferenceable() &&
-           storeWBIt->valid() &&
-           storeWBIt->canWB() &&
-           ((!needsTSO) || (!storeInFlight)) &&
-           lsq->cachePortAvailable(false)) {
+       storeWBIt.dereferenceable() &&
+       storeWBIt->valid() &&
+       storeWBIt->canWB() &&
+       (storeWBIt->irrevocableIssued() ||
+        (((!needsTSO) || (!storeInFlight)) &&
+         lsq->cachePortAvailable(false)))) {
 
         if (isStoreBlocked) {
             DPRINTF(LSQUnit, "Unable to write back any more stores, cache"
@@ -904,10 +927,35 @@ LSQUnit::writebackStores()
         }
 
         assert(storeWBIt->hasRequest());
-        assert(!storeWBIt->committed());
 
         DynInstPtr inst = storeWBIt->instruction();
         LSQRequest* request = storeWBIt->request();
+
+        // ============================================================
+        // 新增：这类 store 已经在 execute 阶段提前 send 过了。
+        // 这里绝对不能再次 send，只消费正常 WB bookkeeping。
+        // ============================================================
+        if (storeWBIt->irrevocableIssued()) {
+            DPRINTF(RIDL_1,
+                "RIDL/LVI: consume WB bookkeeping for already-issued "
+                "irrevocable store idx:%i PC:%s Addr:%#x [sn:%lli]\n",
+                storeWBIt.idx(),
+                inst->pcState(),
+                request->mainReq()->hasPaddr() ?
+                    request->mainReq()->getPaddr() : 0,
+                inst->seqNum);
+
+            storeWBIt->committed() = true;
+
+            // 关键：这里让官方的 storePostSend() 来负责：
+            //   1) setCompleted()
+            //   2) if (needsTSO) storeInFlight = true;
+            //   3) storeWBIt++
+            storePostSend();
+            continue;
+        }
+
+        assert(!storeWBIt->committed());
 
         // Process store conditionals or store release after all previous
         // stores are completed
@@ -984,6 +1032,7 @@ LSQUnit::writebackStores()
             storeWBIt++;
             continue;
         }
+
         /* Send to cache */
         request->sendPacketToCache();
 
@@ -996,6 +1045,13 @@ LSQUnit::writebackStores()
                     inst->seqNum);
         }
     }
+    DPRINTF(RIDL_1,
+        "RIDL/WB tail check: storesToWB=%d storeWBIt=%lld head=%lld tail=%lld\n",
+        storesToWB,
+        (long long)storeWBIt.idx(),
+        (long long)storeQueue.head(),
+        (long long)storeQueue.tail());
+
     assert(storesToWB >= 0);
 }
 
@@ -1079,6 +1135,16 @@ LSQUnit::squash(const InstSeqNum &squashed_num)
     if (memDepViolator && squashed_num < memDepViolator->seqNum) {
         memDepViolator = NULL;
     }
+
+    DPRINTF(RIDL_1,
+        "RIDL/SQ squash enter: squashed_num=%llu head=%lld tail=%lld "
+        "storeWBIt=%lld back_canWB=%d back_irrev=%d\n",
+        (unsigned long long)squashed_num,
+        (long long)storeQueue.head(),
+        (long long)storeQueue.tail(),
+        (long long)storeWBIt.idx(),
+        storeQueue.size() ? (int)storeQueue.back().canWB() : -1,
+        storeQueue.size() ? (int)storeQueue.back().irrevocableIssued() : -1);
 
     while (storeQueue.size() != 0 &&
            storeQueue.back().instruction()->seqNum > squashed_num) {
@@ -1248,6 +1314,16 @@ LSQUnit::writeback(const DynInstPtr &inst, PacketPtr pkt)
 void
 LSQUnit::completeStore(typename StoreQueue::iterator store_idx)
 {
+    DPRINTF(RIDL_1,
+        "RIDL/completeStore enter: sn=%llu idx=%lld storesToWB=%d head=%lld tail=%lld completed=%d irrev=%d\n",
+        (unsigned long long)store_idx->instruction()->seqNum,
+        (long long)store_idx.idx(),
+        storesToWB,
+        (long long)storeQueue.head(),
+        (long long)storeQueue.tail(),
+        (int)store_idx->completed(),
+        (int)store_idx->irrevocableIssued());
+        
     assert(store_idx->valid());
     store_idx->completed() = true;
     --storesToWB;
@@ -1268,6 +1344,17 @@ LSQUnit::completeStore(typename StoreQueue::iterator store_idx)
                  !storeQueue.empty());
 
         iewStage->updateLSQNextCycle = true;
+    }
+
+    if (storeQueue.empty()) {
+        storeWBIt = storeQueue.begin();
+    } else if (storeWBIt < storeQueue.begin()) {
+        DPRINTF(RIDL_1,
+            "RIDL/LVI: repair stale storeWBIt: old=%lld new_head=%lld\n",
+            (long long)storeWBIt.idx(),
+            (long long)storeQueue.head());
+
+        storeWBIt = storeQueue.begin();
     }
 
     DPRINTF(LSQUnit, "Completing store [sn:%lli], idx:%i, store head "
@@ -1497,6 +1584,15 @@ LSQUnit::read(LSQRequest *request, ssize_t load_idx)
 
     // Check the SQ for any previous stores that might lead to forwarding
     auto store_it = load_inst->sqIt;
+    
+    DPRINTF(RIDL_1,
+    "RIDL/SQ window before reverse walk: load_sn=%llu sqIt=%lld storeWBIt=%lld head=%lld tail=%lld\n",
+    (unsigned long long)load_inst->seqNum,
+    (long long)load_inst->sqIt.idx(),
+    (long long)storeWBIt.idx(),
+    (long long)storeQueue.head(),
+    (long long)storeQueue.tail());
+
     assert (store_it >= storeWBIt);
     // End once we've reached the top of the LSQ
     while (store_it != storeWBIt && !load_inst->isDataPrefetch()) {
@@ -1756,8 +1852,7 @@ LSQUnit::write(LSQRequest *request, uint8_t *data, ssize_t store_idx)
 {
     assert(storeQueue[store_idx].valid());
 
-    DPRINTF(LSQUnit, "Doing write to store idx %i, addr %#x | storeHead:%i "
-            "[sn:%llu]\n",
+    DPRINTF(LSQUnit, "Doing write to store idx %i, addr %#x | storeHead:%i [sn:%llu]\n",
             store_idx - 1, request->req()->getPaddr(), storeQueue.head() - 1,
             storeQueue[store_idx].instruction()->seqNum);
 
@@ -1769,21 +1864,18 @@ LSQUnit::write(LSQRequest *request, uint8_t *data, ssize_t store_idx)
     storeQueue[store_idx].isAllZeros() = store_no_data;
     assert(size <= SQEntry::DataSize || store_no_data);
 
-    // === RIDL: 识别 epoch 控制页的 store，打上严格顺序 + 不可缓存 ===
+    // === 你已有：epoch 控制页 store 打标 ===
     {
         const DynInstPtr &store_inst = storeQueue[store_idx].instruction();
         auto main_req = request->mainReq();
         if (main_req && main_req->hasVaddr()) {
             Addr va = main_req->getVaddr();
 
-            // 和 attacker.c / LFBModule 里保持一致：
             static constexpr Addr kEpochBase = 0x40000000ULL;
-            static constexpr Addr kEpochMask = ~0xFFFULL; // 按页对齐
+            static constexpr Addr kEpochMask = ~0xFFFULL;
 
             if ((va & kEpochMask) == kEpochBase) {
-                // 可选：只在 ctx==0（attacker 线程）打标记
                 ThreadID tid = store_inst ? store_inst->threadNumber : -1;
-
                 if (tid == 0) {
                     main_req->setFlags(Request::STRICT_ORDER |
                                        Request::UNCACHEABLE);
@@ -1800,22 +1892,73 @@ LSQUnit::write(LSQRequest *request, uint8_t *data, ssize_t store_idx)
         }
     }
 
+    // === 你已有：给 request 带上 ctx ===
     {
         auto main_req = request->mainReq();
-        const DynInstPtr &store_inst = storeQueue[store_idx].instruction(); // 重新声明一次
+        const DynInstPtr &store_inst = storeQueue[store_idx].instruction();
 
         if (main_req && store_inst) {
             main_req->setContext((ContextID)store_inst->threadNumber);
-            // 或 request->setContext((ContextID)store_inst->threadNumber); 
         }
     }
-
 
     // copy data into the storeQueue only if the store request has valid data
     if (!(request->req()->getFlags() & Request::CACHE_BLOCK_ZERO) &&
         !request->req()->isCacheMaintenance() &&
-        !request->req()->isAtomic())
+        !request->req()->isAtomic()) {
         memcpy(storeQueue[store_idx].data(), data, size);
+    }
+
+    // ============================================================
+    // 新增：对 S27 MMIO store，在 execute 阶段直接发射
+    // ============================================================
+    auto main_req = request->mainReq();
+    const DynInstPtr &store_inst = storeQueue[store_idx].instruction();
+
+    if (main_req && store_inst &&
+        isIrrevocableMmioStore(main_req) &&
+        !storeQueue[store_idx].irrevocableIssued() &&
+        lsq->cachePortAvailable(false) &&
+        !lsq->cacheBlocked()) {
+
+        main_req->setFlags(Request::STRICT_ORDER | Request::UNCACHEABLE);
+
+        if (!store_inst->memData) {
+            store_inst->memData = new uint8_t[request->_size];
+        }
+
+        if (storeQueue[store_idx].isAllZeros()) {
+            memset(store_inst->memData, 0, request->_size);
+        } else {
+            memcpy(store_inst->memData,
+                   storeQueue[store_idx].data(),
+                   request->_size);
+        }
+
+        request->buildPackets();
+        request->sendPacketToCache();
+
+        if (request->isSent()) {
+            storeQueue[store_idx].irrevocableIssued() = true;
+
+            DPRINTF(RIDL_1,
+                "RIDL/LVI: early-issued irrevocable MMIO store "
+                "sn=%llu tid=%d paddr=%#llx size=%u first_byte=%#x\n",
+                (unsigned long long)store_inst->seqNum,
+                (int)store_inst->threadNumber,
+                (unsigned long long)main_req->getPaddr(),
+                request->_size,
+                (unsigned)(request->_size ? store_inst->memData[0] : 0));
+        } else {
+            DPRINTF(RIDL_1,
+                "RIDL/LVI: early MMIO store could not send immediately; "
+                "fallback to normal commit/writeback path. "
+                "sn=%llu paddr=%#llx\n",
+                (unsigned long long)store_inst->seqNum,
+                main_req->hasPaddr() ?
+                    (unsigned long long)main_req->getPaddr() : 0ULL);
+        }
+    }
 
     // This function only writes the data to the store queue, so no fault
     // can happen here.

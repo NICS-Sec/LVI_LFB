@@ -1,4 +1,3 @@
-# gem5_device/s27_locked_dev/s27_locked_dev.py
 from m5.params import *
 from m5.objects.Device import BasicPioDevice
 

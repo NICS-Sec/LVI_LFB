@@ -163,6 +163,8 @@ class LSQUnit
          */
         bool _isAllZeros = false;
 
+        bool _irrevocableIssued = false;
+
       public:
         static constexpr size_t DataSize = sizeof(_data);
         /** Constructs an empty store queue entry. */
@@ -177,7 +179,7 @@ class LSQUnit
         clear()
         {
             LSQEntry::clear();
-            _canWB = _completed = _committed = _isAllZeros = false;
+            _canWB = _completed = _committed = _isAllZeros = _irrevocableIssued = false;
         }
 
         /** Member accessors. */
@@ -192,6 +194,8 @@ class LSQUnit
         const bool& isAllZeros() const { return _isAllZeros; }
         char* data() { return _data; }
         const char* data() const { return _data; }
+        bool& irrevocableIssued() { return _irrevocableIssued; }
+        const bool& irrevocableIssued() const { return _irrevocableIssued; }
         /** @} */
     };
     using LQEntry = LSQEntry;
@@ -378,6 +382,8 @@ class LSQUnit
     /** Handles completing the send of a store to memory. */
     void storePostSend();
 
+    bool isIrrevocableMmioStore(const RequestPtr &req) const;
+    
   public:
     /** Attempts to send a packet to the cache.
      * Check if there are ports available. Return true if
