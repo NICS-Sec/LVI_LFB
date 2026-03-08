@@ -1,0 +1,15 @@
+*.o
+*.out
+*.pyc
+__pycache__/
+.DS_Store
+build/
+m5out/
+*.so
+*.a
+.vscode/
+.idea/
+*.log
+stats.txt
+config.ini
+config.json
